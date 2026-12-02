@@ -226,8 +226,8 @@ class Repository:
         if not index:
             tree = Tree()
             return self.store_object(tree)
-        dirs={}
-        files={}
+        dirs = {}
+        files = {}
         for file_path, obj_hash in index.items():
             parts = file_path.split(os.sep)
             if len(parts) == 1:
@@ -242,6 +242,20 @@ class Repository:
                     if part not in current:
                         current[part] = {}
                     current = current[part]
+
+        def create_tree_recursively(entries):
+            tree = Tree()
+            for name, blob_hash in entries.items():
+                if isinstance(blob_hash, str):
+                    tree.add_entry("100644", name, blob_hash)
+                else:
+                    subtree_hash = create_tree_recursively(blob_hash)
+                    tree.add_entry("40000", name, subtree_hash)
+            return self.store_object(tree)
+
+        root_entries = {**files}
+        for dir_name, dir_content in dirs.items():
+            root_entries[dir_name] = dir_content
 
     def commit(self, message: str, author: str):
         tree_hash = self.create_tree_from_index()
