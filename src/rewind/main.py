@@ -6,9 +6,10 @@ import hashlib
 import json
 import os
 import sys
+import time
 import zlib
 from pathlib import Path
-from typing import Dict  # noqa: UP035
+from typing import Dict, List  # noqa: UP035
 
 
 class RewindObject:
@@ -45,7 +46,8 @@ class Blob(RewindObject):
 class Tree(RewindObject):
     def __init__(self, entries: list[tuple[str, str, str]] | None = None):
         self.entries = entries or []
-        super().__init__("tree", self.entries)
+        content = self._serialize()
+        super().__init__("tree", content)
 
     def _serialize(self) -> bytes:
         serialized_entries = b""
@@ -71,6 +73,63 @@ class Tree(RewindObject):
             tree.entries.append((mode, name, obj_hash))
             idx = null_idx + 21
         return tree
+
+
+class Commit(RewindObject):
+    def __init__(
+        self,
+        tree_hash: str,
+        parent_hash: List[str] | None,
+        author: str,
+        committer: str,
+        message: str,
+        timestamp: int | None = None,
+    ):
+        self.tree_hash = tree_hash
+        self.parent_hash = parent_hash or []
+        self.author = author
+        self.committer = committer
+        self.message = message
+        self.timestamp = timestamp or int(time.time())
+        content = self._serialize()
+        super().__init__("commit", content)
+
+    def _serialize(self) -> bytes:
+        lines = [f"tree {self.tree_hash}"]
+        for parent in self.parent_hash:
+            lines.append(f"parent {parent}")
+        lines.append(f"author {self.author} {self.timestamp} +0000")
+        lines.append(f"committer {self.committer} {self.timestamp} +0000")
+        lines.append("")
+        lines.append(self.message)
+        return "\n".join(lines).encode()
+
+    @classmethod
+    def from_content(cls, content: bytes) -> Commit:
+        lines = content.decode().splitlines()
+        tree_hash = None
+        parent_hash = []
+        author = None
+        committer = None
+        message_start = 0
+        timestamp = 0
+        for i, line in enumerate(lines):
+            if line.startswith("tree "):
+                tree_hash = line.split(" ", 1)[1]
+            elif line.startswith("parent "):
+                parent_hash.append(line.split(" ", 1)[1])
+            elif line.startswith("author "):
+                author_parts = line.split(" ", 1)[1]
+                author = author_parts.rsplit(" ", 2)[0]
+                timestamp = int(author_parts.rsplit(" ", 2)[1])
+            elif line.startswith("committer "):
+                committer = line.split(" ", 1)[1].rsplit(" ", 2)[0]
+
+            elif line == "":
+                message_start = i + 1
+                break
+        message = "\n".join(lines[message_start:])
+        return cls(tree_hash, parent_hash, author, committer, message, timestamp)
 
 
 class Repository:
@@ -257,8 +316,64 @@ class Repository:
         for dir_name, dir_content in dirs.items():
             root_entries[dir_name] = dir_content
 
+    def get_current_branch(self) -> str:
+        if not self.head_file.exists():
+            return "main"  # Default branch name
+        head_content = self.head_file.read_text().strip()
+        if head_content.startswith("ref:"):
+            return head_content.split("/")[-1]
+        return "HEAD"  # detached HEAD state
+
+    def get_branch_commits(self,current_branch: str):
+        branch_ref = self.heads_dir / current_branch
+
+        if branch_ref.exists():
+            return  branch_ref.read_text().strip()
+
+        return None  # No commits yet for this branch
+    
+    def load_object(self, obj_hash: str) -> RewindObject:
+        obj_dir = self.objects_dir / obj_hash[:2]
+        obj_file = obj_dir / obj_hash[2:]
+        if not obj_file.exists():
+            raise FileNotFoundError(f"Object {obj_hash} not found in repository")
+        data = obj_file.read_bytes()
+        return RewindObject.deserialize(data)
+
+    def set_branch_commit(self, branch: str, commit_hash: str):
+        branch_ref = self.heads_dir / branch
+        branch_ref.write_text(commit_hash)
+    
     def commit(self, message: str, author: str):
         tree_hash = self.create_tree_from_index()
+        current_branch=self.get_current_branch()
+        parent_commits=self.get_branch_commits(current_branch)
+        parent_hash = [parent_commits] if parent_commits else []
+        index=self.load_index()
+        if not index:
+            print("Nothing to commit, working tree clean")
+            return None
+        if parent_commits:
+            parent_commit_obj=self.load_object(parent_commits)
+            parent_commit_data=Commit.from_content(parent_commit_obj.content)
+            if tree_hash==parent_commit_data.tree_hash:
+                print("Nothing to commit, working tree clean")
+                return None
+            
+
+        commit = Commit(
+            tree_hash=tree_hash,
+            parent_hash=parent_hash,
+            author=author,
+            committer=author,
+            message=message,
+        
+        )
+        commit_hash=self.store_object(commit)
+        self.save_index({})  # Clear the index after committing
+        self.set_branch_commit(current_branch, commit_hash)
+        print(f"Committed to {current_branch} with hash {commit_hash}")
+        return commit_hash
 
 
 def main() -> None:
@@ -328,4 +443,5 @@ def main() -> None:
         sys.exit(1)
 
 
-main()
+if __name__ == "__main__":
+    main()
