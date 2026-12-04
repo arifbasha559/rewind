@@ -1,325 +1,13 @@
-from __future__ import annotations
-
-import argparse
 import fnmatch
-import hashlib
 import json
-import logging
 import shutil
-import sys
 import time
-import zlib
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple  # noqa: UP035
+from typing import Dict, List  # noqa: UP035
 
-from rich.console import Console
-from rich.logging import RichHandler
-
-console = Console()
-logger = logging.getLogger("rewind")
-
-
-def setup_logging(debug: bool) -> None:
-    """Wire up rich-formatted logging. Debug mode shows internal trace messages."""
-    logging.basicConfig(
-        level=logging.DEBUG if debug else logging.WARNING,
-        format="%(message)s",
-        datefmt="[%X]",
-        handlers=[
-            RichHandler(
-                console=console,
-                show_time=debug,
-                show_path=False,
-                markup=True,
-                rich_tracebacks=debug,
-            )
-        ],
-    )
-
-
-IGNORE_TEMPLATES: Dict[str, List[str]] = {
-    "python": [
-        "__pycache__/",
-        "*.py[cod]",
-        "*$py.class",
-        ".venv/",
-        "venv/",
-        "env/",
-        "build/",
-        "dist/",
-        "*.egg-info/",
-        ".eggs/",
-        ".mypy_cache/",
-        ".pytest_cache/",
-        ".ruff_cache/",
-        "*.log",
-    ],
-    "java": [
-        "*.class",
-        "*.jar",
-        "*.war",
-        "*.ear",
-        "target/",
-        ".gradle/",
-        "build/",
-        "out/",
-        ".idea/",
-        "*.iml",
-    ],
-    "kotlin": [
-        "*.class",
-        "build/",
-        ".gradle/",
-        "out/",
-        ".idea/",
-        "*.iml",
-        "local.properties",
-    ],
-    "cpp": [
-        "*.o",
-        "*.obj",
-        "*.exe",
-        "*.out",
-        "*.a",
-        "*.so",
-        "*.dylib",
-        "*.dll",
-        "build/",
-        "cmake-build-*/",
-        "CMakeFiles/",
-        "CMakeCache.txt",
-        "*.ilk",
-        "*.pdb",
-    ],
-    "c": [
-        "*.o",
-        "*.obj",
-        "*.exe",
-        "*.out",
-        "*.a",
-        "*.so",
-        "*.dylib",
-        "build/",
-        "*.gch",
-    ],
-    "javascript": [
-        "node_modules/",
-        "npm-debug.log*",
-        "yarn-debug.log*",
-        "yarn-error.log*",
-        "dist/",
-        "build/",
-        ".next/",
-        ".nuxt/",
-        ".cache/",
-        "coverage/",
-        ".env",
-        ".env.local",
-    ],
-    "typescript": [
-        "node_modules/",
-        "npm-debug.log*",
-        "dist/",
-        "build/",
-        ".next/",
-        ".cache/",
-        "coverage/",
-        "*.tsbuildinfo",
-        ".env",
-        ".env.local",
-    ],
-    "go": [
-        "*.exe",
-        "*.exe~",
-        "*.dll",
-        "*.so",
-        "*.dylib",
-        "*.test",
-        "*.out",
-        "bin/",
-        "vendor/",
-        "coverage.out",
-    ],
-    "rust": [
-        "/target/",
-        "**/*.rs.bk",
-        "*.pdb",
-    ],
-    "csharp": [
-        "bin/",
-        "obj/",
-        "*.user",
-        "*.suo",
-        ".vs/",
-        "*.dll",
-        "*.pdb",
-        "packages/",
-    ],
-    "ruby": [
-        "*.gem",
-        ".bundle/",
-        "vendor/bundle/",
-        "log/",
-        "tmp/",
-        ".yardoc/",
-        "_yardoc/",
-        "coverage/",
-    ],
-    "php": [
-        "vendor/",
-        ".env",
-        "*.log",
-        "/.phpunit.cache/",
-    ],
-    "swift": [
-        ".build/",
-        "DerivedData/",
-        ".swiftpm/",
-        "*.xcodeproj/",
-    ],
-    "dart": [
-        ".dart_tool/",
-        ".packages",
-        "build/",
-        ".flutter-plugins",
-        ".flutter-plugins-dependencies",
-    ],
-}
-
-
-class RewindObject:
-    def __init__(self, obj_type: str, content: bytes):
-        self.type = obj_type
-        self.content = content
-
-    def hash(self) -> str:
-        header = f"{self.type} {len(self.content)}\0".encode()
-        return hashlib.sha1(header + self.content).hexdigest()
-
-    def serialize(self) -> bytes:
-        header = f"{self.type} {len(self.content)}\0".encode()
-        return zlib.compress(header + self.content)
-
-    @classmethod
-    def deserialize(cls, data: bytes) -> RewindObject:
-        decompressed = zlib.decompress(data)
-        null_idx = decompressed.find(b"\0")
-        header = decompressed[:null_idx].decode()
-        content = decompressed[null_idx + 1 :]
-        obj_type, _ = header.split(" ")
-        return cls(obj_type, content)
-
-
-class Blob(RewindObject):
-    def __init__(self, content: bytes):
-        super().__init__("blob", content)
-
-
-class Tree(RewindObject):
-    def __init__(self, entries: List[Tuple[str, str, str]] | None = None):
-        self.entries = entries or []
-        content = self._serialize_entries()
-        super().__init__("tree", content)
-
-    def _serialize_entries(self) -> bytes:
-        content = b""
-        for mode, name, obj_hash in sorted(self.entries):
-            content += f"{mode} {name}\0".encode()
-            content += bytes.fromhex(obj_hash)
-        return content
-
-    def add_entry(self, mode: str, name: str, obj_hash: str):
-        self.entries.append((mode, name, obj_hash))
-        self.content = self._serialize_entries()
-
-    @classmethod
-    def from_content(cls, content: bytes) -> Tree:
-        tree = cls()
-        i = 0
-        while i < len(content):
-            null_idx = content.find(b"\0", i)
-            if null_idx == -1:
-                break
-            mode_name = content[i:null_idx].decode()
-            mode, name = mode_name.split(" ", 1)
-            obj_hash = content[null_idx + 1 : null_idx + 21].hex()
-            tree.entries.append((mode, name, obj_hash))
-            i = null_idx + 21
-        return tree
-
-
-class Commit(RewindObject):
-    def __init__(
-        self,
-        tree_hash: str,
-        parent_hashes: List[str],
-        author: str,
-        committer: str,
-        message: str,
-        timestamp: int | None = None,
-    ):
-        self.tree_hash = tree_hash
-        self.parent_hashes = parent_hashes
-        self.author = author
-        self.committer = committer
-        self.message = message
-        self.timestamp = timestamp or int(time.time())
-        content = self._serialize_commit()
-        super().__init__("commit", content)
-
-    def _serialize_commit(self):
-        lines = [f"tree {self.tree_hash}"]
-        for parent in self.parent_hashes:
-            lines.append(f"parent {parent}")
-        lines.append(f"author {self.author} {self.timestamp} +0000")
-        lines.append(f"committer {self.committer} {self.timestamp} +0000")
-        lines.append("")
-        lines.append(self.message)
-        return "\n".join(lines).encode()
-
-    @classmethod
-    def from_content(cls, content: bytes) -> Commit:
-        lines = content.decode().split("\n")
-        tree_hash = None
-        parent_hashes = []
-        author = None
-        committer = None
-        message_start = 0
-        for i, line in enumerate(lines):
-            if line.startswith("tree "):
-                tree_hash = line[5:]
-            elif line.startswith("parent "):
-                parent_hashes.append(line[7:])
-            elif line.startswith("author "):
-                author_parts = line[7:].rsplit(" ", 2)
-                author = author_parts[0]
-                timestamp = int(author_parts[1])
-            elif line.startswith("committer "):
-                committer_parts = line[10:].rsplit(" ", 2)
-                committer = committer_parts[0]
-            elif line == "":
-                message_start = i + 1
-                break
-        message = "\n".join(lines[message_start:])
-        commit = cls(tree_hash, parent_hashes, author, committer, message, timestamp)  # type: ignore
-        return commit
-
-
-def resolve_templates(names: List[str]) -> Tuple[List[str], List[str]]:
-    """Turns template names into .rewindignore lines. Returns (lines, unknown_names)."""
-    lines: List[str] = []
-    unknown: List[str] = []
-    for raw_name in names:
-        key = raw_name.strip().lower()
-        if not key:
-            continue
-        if key not in IGNORE_TEMPLATES:
-            unknown.append(raw_name.strip())
-            continue
-        lines.append(f"# --- {key} ---")
-        lines.extend(IGNORE_TEMPLATES[key])
-        lines.append("")
-    return lines, unknown
+from .console import console, logger
+from .ignore import IGNORE_TEMPLATES, resolve_templates
+from .objects import Blob, Commit, RewindObject, Tree
 
 
 class Repository:
@@ -344,8 +32,8 @@ class Repository:
         self.ref_dir.mkdir()
         self.heads_dir.mkdir()
 
-        self.head_file.write_text("ref: refs/heads/master\n")
-        logger.debug("Wrote HEAD -> refs/heads/master")
+        self.head_file.write_text("ref: refs/heads/main\n")
+        logger.debug("Wrote HEAD -> refs/heads/main")
 
         self.save_index({})
 
@@ -400,22 +88,22 @@ class Repository:
 
         return obj_hash
 
-    def load_index(self) -> Dict[str, str]:
+    def load_index(self) -> Dict[str, str]:  # noqa: UP006
         if not self.index_file.exists():
             return {}
         try:
             return json.loads(self.index_file.read_text())
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             logger.debug(f"Failed to parse index, treating as empty: {e}")
             return {}
 
-    def save_index(self, index: Dict[str, str]):
+    def save_index(self, index: Dict[str, str]):  # noqa: UP006
         self.index_file.write_text(json.dumps(index, indent=2))
         logger.debug(
             f"Saved index with {len(index)} entr{'y' if len(index) == 1 else 'ies'}"
         )
 
-    def load_ignore_patterns(self) -> List[str]:
+    def load_ignore_patterns(self) -> List[str]:  # noqa: UP006
         """Reads .rewindignore, skipping blank lines and # comments. Gitignore-style."""
         if not self.ignore_file.exists():
             logger.debug(f"No .rewindignore at [cyan]{self.ignore_file}[/cyan]")
@@ -432,7 +120,7 @@ class Repository:
         )
         return patterns
 
-    def is_ignored(self, rel_path: str, patterns: List[str] | None = None) -> bool:
+    def is_ignored(self, rel_path: str, patterns: List[str] | None = None) -> bool:  # noqa: UP006
         """Checks a working-dir-relative path against .rewindignore patterns.
 
         Supports: plain globs against the full path or filename (*.log, build/*),
@@ -563,7 +251,7 @@ class Repository:
                     current = current[part]
                 current[parts[-1]] = blob_hash
 
-        def create_tree_recursive(entries_dict: Dict):
+        def create_tree_recursive(entries_dict: Dict):  # noqa: UP006
             tree = Tree()
             for name, blob_hash in entries_dict.items():
                 if isinstance(blob_hash, str):
@@ -585,7 +273,7 @@ class Repository:
 
     def get_current_branch(self) -> str:
         if not self.head_file.exists():
-            return "master"
+            return "main"
         head_content = self.head_file.read_text().strip()
         if head_content.startswith("ref: refs/heads/"):
             return head_content[16:]
@@ -656,7 +344,7 @@ class Repository:
                         obj_hash, f"{full_name}/"
                     )
                     files.update(subtree_files)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             logger.warning(f"Could not read tree {tree_hash}: {e}")
         return files
 
@@ -673,7 +361,7 @@ class Repository:
                     files_to_clear = self.get_files_from_tree_recursive(
                         prev_commit.tree_hash
                     )
-        except Exception:
+        except Exception:  # noqa: BLE001
             files_to_clear = set()
 
         branch_file = self.heads_dir / branch
@@ -729,7 +417,7 @@ class Repository:
             try:
                 if file_path.is_file():
                     file_path.unlink()
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001
                 logger.debug(f"Could not remove {rel_path}: {e}")
 
         target_commit_obj = self.load_object(target_commit_hash)
@@ -801,7 +489,7 @@ class Repository:
                     commit_hash = (
                         commit.parent_hashes[0] if commit.parent_hashes else None
                     )
-                except Exception:
+                except Exception:  # noqa: BLE001
                     break
 
         size_bytes = sum(
@@ -860,16 +548,22 @@ class Repository:
                 f"\n[yellow]WARNING: This is irreversible![/yellow] "
                 f"To confirm, type the folder name [bold]{expected}[/bold]."
             )
-            answer = input('>>>  ').strip().lower()
+            answer = input(">>>  ").strip().lower()
             if answer != expected:
-                console.print("[yellow]Aborted — folder name didn't match. Nothing was deleted.[/yellow]")
+                console.print(
+                    "[yellow]Aborted — folder name didn't match. Nothing was deleted.[/yellow]"
+                )
                 return False
-            console.print("\n[yellow]WARNING: This will permanently delete the .rewind directory![/yellow]"
-                          " Type [bold]'yes'[/bold] to confirm.")
-            
-            answer2 = input('>>>  ').strip().lower()
+            console.print(
+                "\n[yellow]WARNING: This will permanently delete the .rewind directory![/yellow]"
+                " Type [bold]'yes'[/bold] to confirm."
+            )
+
+            answer2 = input(">>>  ").strip().lower()
             if answer2 != "yes":
-                console.print("[yellow]Aborted — confirmation not given. Nothing was deleted.[/yellow]")
+                console.print(
+                    "[yellow]Aborted — confirmation not given. Nothing was deleted.[/yellow]"
+                )
                 return False
         if backup:
             archive_path = shutil.make_archive(
@@ -931,11 +625,11 @@ class Repository:
                 elif mode.startswith("400"):
                     subindex = self.build_index_from_tree(obj_hash, f"{full_name}/")
                     index.update(subindex)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             logger.warning(f"Could not read tree {tree_hash}: {e}")
         return index
 
-    def get_all_files(self) -> List[Path]:
+    def get_all_files(self) -> List[Path]:  # noqa: UP006
         files = []
         ignored_count = 0
         patterns = self.load_ignore_patterns()
@@ -967,7 +661,7 @@ class Repository:
                 commit = Commit.from_content(commit_obj.content)
                 if commit.tree_hash:
                     last_index_files = self.build_index_from_tree(commit.tree_hash)
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001
                 logger.debug(f"Could not load last commit tree: {e}")
                 last_index_files = {}
 
@@ -978,7 +672,7 @@ class Repository:
                 content = item.read_bytes()
                 blob = Blob(content)
                 working_files[rel_path] = blob.hash()
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001
                 logger.debug(f"Skipping unreadable file {rel_path}: {e}")
                 continue
 
@@ -1000,8 +694,8 @@ class Repository:
             for stage_status, file_path in sorted(staged_files):
                 console.print(f"   [green]{stage_status}: {file_path}[/green]")
 
-        for file_path in working_files:
-            if file_path in index:
+        for file_path in working_files:  # noqa: PLC0206
+            if file_path in index:  # noqa: SIM102
                 if working_files[file_path] != index[file_path]:
                     unstaged_files.append(file_path)
 
@@ -1035,155 +729,3 @@ class Repository:
             and not untracked_files
         ):
             console.print("\n[green]nothing to commit, working tree clean[/green]")
-
-
-def main():
-    parser = argparse.ArgumentParser(
-        prog="rewind",
-        description="Rewind - a tool for managing and reverting changes in your project.",
-    )
-    parser.add_argument(
-        "--debug",
-        action="store_true",
-        help="Show internal debug output (object hashing, index writes, tree building, etc.)",
-    )
-    subparsers = parser.add_subparsers(dest="command", help="Available commands")
-
-    init_parser = subparsers.add_parser("init", help="Initialize a new repository")
-    init_parser.add_argument(
-        "-t",
-        "--template",
-        help="Comma-separated language template(s) for .rewindignore, e.g. python,javascript",
-    )
-    init_parser.add_argument(
-        "--list-templates",
-        action="store_true",
-        help="List available ignore templates and exit",
-    )
-
-    add_parser = subparsers.add_parser(
-        "add", help="Add files and directories to the staging area"
-    )
-    add_parser.add_argument("paths", nargs="+", help="Files and directories to add")
-
-    commit_parser = subparsers.add_parser("commit", help="Create a new commit")
-    commit_parser.add_argument("-m", "--message", help="Commit message", required=True)
-    commit_parser.add_argument("--author", help="Author name and email")
-
-    checkout_parser = subparsers.add_parser("checkout", help="Move/Create a new branch")
-    checkout_parser.add_argument("branch", help="Branch to switch to")
-    checkout_parser.add_argument(
-        "-b",
-        "--create-branch",
-        action="store_true",
-        help="Create and switch to a new branch",
-    )
-
-    branch_parser = subparsers.add_parser("branch", help="List or manage branches")
-    branch_parser.add_argument("name", nargs="?")
-    branch_parser.add_argument(
-        "-d", "--delete", action="store_true", help="Delete the branch"
-    )
-
-    log_parser = subparsers.add_parser("log", help="Show commit history")
-    log_parser.add_argument(
-        "-n", "--max-count", type=int, default=10, help="Limit commits shown"
-    )
-
-    subparsers.add_parser("status", help="Show repository status")
-
-    deinit_parser = subparsers.add_parser(
-        "deinit", help="Remove version control, keeping working files"
-    )
-    deinit_parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Show what would be deleted, change nothing",
-    )
-    deinit_parser.add_argument(
-        "--force", action="store_true", help="Skip the confirmation prompt"
-    )
-    deinit_parser.add_argument(
-        "--backup",
-        action="store_true",
-        help="Archive .rewind to a .tar.gz before deleting",
-    )
-    deinit_parser.add_argument(
-        "--keep-ignored",
-        action="store_true",
-        help="Preserve .rewindignore instead of deleting it",
-    )
-
-    args = parser.parse_args()
-    setup_logging(args.debug)
-
-    if not args.command:
-        parser.print_help()
-        return
-
-    repo = Repository()
-    not_a_repo_msg = (
-        "[red]\u2717 Not a rewind repository.[/red] Run [cyan]rewind init[/cyan] first."
-    )
-
-    try:
-        if args.command == "init":
-            if args.list_templates:
-                console.print("[bold]Available ignore templates:[/bold]")
-                for key in sorted(IGNORE_TEMPLATES):
-                    console.print(f"  {key}")
-                return
-
-            if not repo.init(template=args.template):
-                console.print("[yellow]Repository already exists[/yellow]")
-                return
-        elif args.command == "add":
-            if not repo.rewind_dir.exists():
-                console.print(not_a_repo_msg)
-                return
-            for path in args.paths:
-                repo.add_path(path)
-        elif args.command == "commit":
-            if not repo.rewind_dir.exists():
-                console.print(not_a_repo_msg)
-                return
-            author = args.author or "Rewind user <user@rewind.com>"
-            repo.commit(args.message, author)
-        elif args.command == "checkout":
-            if not repo.rewind_dir.exists():
-                console.print(not_a_repo_msg)
-                return
-            repo.checkout(args.branch, args.create_branch)
-        elif args.command == "branch":
-            if not repo.rewind_dir.exists():
-                console.print(not_a_repo_msg)
-                return
-            repo.branch(args.name, args.delete)
-        elif args.command == "log":
-            if not repo.rewind_dir.exists():
-                console.print(not_a_repo_msg)
-                return
-            repo.log(args.max_count)
-        elif args.command == "status":
-            if not repo.rewind_dir.exists():
-                console.print(not_a_repo_msg)
-                return
-            repo.status()
-        elif args.command == "deinit":
-            if not repo.rewind_dir.exists():
-                console.print(not_a_repo_msg)
-                return
-            repo.deinit(
-                dry_run=args.dry_run,
-                force=args.force,
-                backup=args.backup,
-                keep_ignored=args.keep_ignored,
-            )
-
-    except Exception as e:
-        logger.error(f"[red]Error:[/red] {e}")
-        sys.exit(1)
-
-
-if __name__ == "__main__":
-    main()
