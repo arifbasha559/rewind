@@ -33,7 +33,7 @@ class Blob(RewindObject):
 
 
 class Tree(RewindObject):
-    def __init__(self, entries: List[Tuple[str, str, str]] | None = None):
+    def __init__(self, entries: List[Tuple[str, str, str]] | None = None):  # noqa: UP006
         self.entries = entries or []
         content = self._serialize_entries()
         super().__init__("tree", content)
@@ -69,7 +69,7 @@ class Commit(RewindObject):
     def __init__(
         self,
         tree_hash: str,
-        parent_hashes: List[str],
+        parent_hashes: List[str],  # noqa: UP006
         author: str,
         committer: str,
         message: str,

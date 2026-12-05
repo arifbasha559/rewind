@@ -83,6 +83,28 @@ def main():
         help="Preserve .rewindignore instead of deleting it",
     )
 
+    remote_parser = subparsers.add_parser("remote", help="Manage remote repositories")
+    remote_subparsers = remote_parser.add_subparsers(dest="remote_command")
+
+    remote_add_parser = remote_subparsers.add_parser("add", help="Add a remote")
+    remote_add_parser.add_argument("name", help="Remote name, e.g. origin")
+    remote_add_parser.add_argument("path", help="Path to the other rewind repository")
+
+    remote_remove_parser = remote_subparsers.add_parser(
+        "remove", help="Remove a remote"
+    )
+    remote_remove_parser.add_argument("name", help="Remote name to remove")
+
+    remote_subparsers.add_parser("list", help="List configured remotes")
+
+    clone_parser = subparsers.add_parser("clone", help="Clone a rewind repository")
+    clone_parser.add_argument("source", help="Path to the repository to clone")
+    clone_parser.add_argument(
+        "destination",
+        nargs="?",
+        help="Destination folder (defaults to the source's name)",
+    )
+
     args = parser.parse_args()
     setup_logging(args.debug)
 
@@ -148,7 +170,21 @@ def main():
                 backup=args.backup,
                 keep_ignored=args.keep_ignored,
             )
+        elif args.command == "remote":
+            if not repo.rewind_dir.exists():
+                console.print(not_a_repo_msg)
+                return
 
+            if args.remote_command == "add":
+                repo.add_remote(args.name, args.path)
+            elif args.remote_command == "remove":
+                repo.remove_remote(args.name)
+            elif args.remote_command == "list" or not args.remote_command:
+                repo.list_remotes()
+        elif args.command == "clone":
+            # Intentionally does not check repo.rewind_dir.exists() — clone is
+            # expected to run where no rewind repository exists yet.
+            repo.clone(args.source, args.destination)
     except Exception as e:  # noqa: BLE001
         logger.error(f"[red]Error:[/red] {e}")
         sys.exit(1)

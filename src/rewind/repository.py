@@ -5,7 +5,7 @@ import time
 from pathlib import Path
 from typing import Dict, List  # noqa: UP035
 
-from .console import console, logger
+from .console import console, logger, table
 from .ignore import IGNORE_TEMPLATES, resolve_templates
 from .objects import Blob, Commit, RewindObject, Tree
 
@@ -20,6 +20,7 @@ class Repository:
         self.head_file = self.rewind_dir / "HEAD"
         self.index_file = self.rewind_dir / "index"
         self.ignore_file = self.path / ".rewindignore"
+        self.config_file = self.rewind_dir / "config"
 
     def init(self, template: str | None = None) -> bool:
         if self.rewind_dir.exists():
@@ -103,6 +104,56 @@ class Repository:
             f"Saved index with {len(index)} entr{'y' if len(index) == 1 else 'ies'}"
         )
 
+    def load_config(self) -> dict:
+        if not self.config_file.exists():
+            return {"remotes": {}}
+        try:
+            config = json.loads(self.config_file.read_text())
+            config.setdefault("remotes", {})
+            return config
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"Failed to parse config, using defaults: {e}")
+            return {"remotes": {}}
+
+    def save_config(self, config: dict):
+        self.config_file.write_text(json.dumps(config, indent=2))
+        logger.debug(f"Saved config with {len(config.get('remotes', {}))} remote(s)")
+
+    def add_remote(self, name: str, path: str):
+        config = self.load_config()
+        resolved = str(Path(path).resolve())
+
+        if name in config["remotes"]:
+            console.print(
+                f"[yellow]Remote '{name}' already pointed to "
+                f"{config['remotes'][name]}, overwriting[/yellow]"
+            )
+
+        config["remotes"][name] = resolved
+        self.save_config(config)
+        console.print(
+            f"[green]✓[/green] Added remote [bold]{name}[/bold] -> {resolved}"
+        )
+
+    def remove_remote(self, name: str):
+        config = self.load_config()
+        if name not in config["remotes"]:
+            console.print(f"[red]✗[/red] Remote '{name}' not found")
+            return
+
+        del config["remotes"][name]
+        self.save_config(config)
+        console.print(f"[green]✓[/green] Removed remote [bold]{name}[/bold]")
+
+    def list_remotes(self):
+        config = self.load_config()
+        remotes = config["remotes"]
+        if not remotes:
+            console.print("[dim]No remotes configured[/dim]")
+            return
+        for name, path in sorted(remotes.items()):
+            console.print(f"[bold]{name}[/bold]  {path}")
+
     def load_ignore_patterns(self) -> List[str]:  # noqa: UP006
         """Reads .rewindignore, skipping blank lines and # comments. Gitignore-style."""
         if not self.ignore_file.exists():
@@ -120,12 +171,18 @@ class Repository:
         )
         return patterns
 
-    def is_ignored(self, rel_path: str, patterns: List[str] | None = None) -> bool:  # noqa: UP006
+    def is_ignored(
+        self, rel_path: str, patterns: List[str] | None = None  # noqa: UP006
+    ) -> bool:  # noqa: RUF100, UP006
         """Checks a working-dir-relative path against .rewindignore patterns.
 
         Supports: plain globs against the full path or filename (*.log, build/*),
         and directory patterns (dist/ matches dist and everything under it).
         """
+
+        if self.is_protected_path(rel_path):
+            return True
+
         if patterns is None:
             patterns = self.load_ignore_patterns()
         if not patterns:
@@ -143,7 +200,6 @@ class Repository:
 
             if fnmatch.fnmatch(rel_path, pattern) or fnmatch.fnmatch(filename, pattern):
                 return True
-
         return False
 
     def add_file(self, path: str):
@@ -162,7 +218,8 @@ class Repository:
         blob = Blob(content)
         blob_hash = self.store_object(blob)
         index = self.load_index()
-        index[path] = blob_hash
+        normalized_path = self.normalize_path(path)
+        index[normalized_path] = blob_hash
         self.save_index(index)
         console.print(f"[green]\u2713[/green] Added [bold]{path}[/bold]")
 
@@ -174,13 +231,13 @@ class Repository:
             raise ValueError(f"{path} is not a directory")
         index = self.load_index()
         patterns = self.load_ignore_patterns()
-        added_count = 0
+        added_count = []
         skipped_count = 0
         for file_path in full_path.rglob("*"):
             if file_path.is_file():
                 if ".rewind" in file_path.parts:
                     continue
-                rel_path = str(file_path.relative_to(self.path))
+                rel_path = self.normalize_path(str(file_path.relative_to(self.path)))
                 if self.is_ignored(rel_path, patterns):
                     skipped_count += 1
                     continue
@@ -188,14 +245,21 @@ class Repository:
                 blob = Blob(content)
                 blob_hash = self.store_object(blob)
                 index[rel_path] = blob_hash
-                added_count += 1
+                added_count.append(rel_path)
 
         self.save_index(index)
 
-        if added_count > 0:
+        if added_count:
             console.print(
-                f"[green]\u2713[/green] Added {added_count} file"
-                f"{'s' if added_count != 1 else ''} from [bold]{path}[/bold]"
+                f"[green]\u2713[/green] Files added from [bold]{path}[/bold]: "
+            )
+            table.add_column("Added Files", style="green")
+            for file in added_count:
+                table.add_row(file)
+            console.print(table)
+            console.print(
+                f"[green]\u2713[/green] Added {len(added_count)} file"
+                f"{'s' if len(added_count) != 1 else ''} from [bold]{path}[/bold]"
             )
         else:
             console.print(f"[dim]Directory {path} already up to date[/dim]")
@@ -637,7 +701,7 @@ class Repository:
             if ".rewind" in item.parts:
                 continue
             if item.is_file():
-                rel_path = str(item.relative_to(self.path))
+                rel_path = self.normalize_path(str(item.relative_to(self.path)))
                 if self.is_ignored(rel_path, patterns):
                     ignored_count += 1
                     continue
@@ -667,7 +731,7 @@ class Repository:
 
         working_files = {}
         for item in self.get_all_files():
-            rel_path = str(item.relative_to(self.path))
+            rel_path = self.normalize_path(str(item.relative_to(self.path)))
             try:
                 content = item.read_bytes()
                 blob = Blob(content)
@@ -694,10 +758,12 @@ class Repository:
             for stage_status, file_path in sorted(staged_files):
                 console.print(f"   [green]{stage_status}: {file_path}[/green]")
 
-        for file_path in working_files:  # noqa: PLC0206
-            if file_path in index:  # noqa: SIM102
-                if working_files[file_path] != index[file_path]:
-                    unstaged_files.append(file_path)
+        for file_path, working_hash in working_files.items():
+            last_index_hash = last_index_files.get(file_path)
+            index_hash = index.get(file_path)
+            comparison_hash = index_hash or last_index_hash
+            if comparison_hash and working_hash != comparison_hash:
+                unstaged_files.append(file_path)
 
         if unstaged_files:
             console.print("\n[bold]Changes not staged for commit:[/bold]")
@@ -709,11 +775,12 @@ class Repository:
                 untracked_files.append(file_path)
 
         if untracked_files:
-            console.print("\n[bold]Untracked files:[/bold]")
+            table.add_column("[bold]Untracked files:[/bold]", style="yellow")
             for file_path in sorted(untracked_files):
-                console.print(f"   [yellow]{file_path}[/yellow]")
+                table.add_row(f"[yellow]{file_path.split('\\')[-1]}[/yellow]")
+            console.print(table)
 
-        for file_path in index:
+        for file_path in set(index.keys()) | set(last_index_files.keys()):
             if file_path not in working_files:
                 deleted_files.append(file_path)
 
@@ -729,3 +796,69 @@ class Repository:
             and not untracked_files
         ):
             console.print("\n[green]nothing to commit, working tree clean[/green]")
+
+    @staticmethod
+    def normalize_path(rel_path: str) -> str:
+        """Convert a path to the forward-slash format used by the index."""
+        return rel_path.replace("\\", "/")
+
+    @staticmethod
+    def is_protected_path(rel_path: str) -> bool:
+        """Return whether a path belongs to repository or environment internals."""
+        normalized = rel_path.replace("\\", "/")
+        parts = set(normalized.split("/"))
+        return bool(parts & {".rewind", ".git", ".venv", "venv", "env"})
+
+    @classmethod
+    def clone(cls, source: str, destination: str | None = None) -> bool:
+        """Clones a local rewind repository into a new directory, like `git clone`.
+
+        Copies objects + branch refs, checks out HEAD's branch, and auto-adds
+        the source as the 'origin' remote.
+        """
+        source_repo = cls(source)
+
+        if not source_repo.rewind_dir.exists():
+            console.print(f"[red]✗[/red] '{source_repo.path}' is not a rewind repository")
+            return False
+
+        dest_path = (
+            Path(destination).resolve() if destination else Path.cwd() / source_repo.path.name
+        )
+
+        if dest_path.exists() and any(dest_path.iterdir()):
+            console.print(f"[red]✗[/red] Destination '{dest_path}' already exists and is not empty")
+            return False
+
+        dest_path.mkdir(parents=True, exist_ok=True)
+        dest_repo = cls(str(dest_path))
+        dest_repo.init()
+        logger.debug(f"Cloning from [cyan]{source_repo.path}[/cyan] into [cyan]{dest_path}[/cyan]")
+
+        if source_repo.objects_dir.exists():
+            shutil.copytree(source_repo.objects_dir, dest_repo.objects_dir, dirs_exist_ok=True)
+            logger.debug("Copied objects/")
+
+        if source_repo.heads_dir.exists():
+            shutil.copytree(source_repo.heads_dir, dest_repo.heads_dir, dirs_exist_ok=True)
+            logger.debug("Copied refs/heads/")
+
+        if source_repo.head_file.exists():
+            dest_repo.head_file.write_text(source_repo.head_file.read_text())
+
+        branch = dest_repo.get_current_branch()
+        commit_hash = dest_repo.get_branch_commit(branch)
+        if commit_hash:
+            try:
+                commit_obj = dest_repo.load_object(commit_hash)
+                commit = Commit.from_content(commit_obj.content)
+                if commit.tree_hash:
+                    dest_repo.restore_tree(commit.tree_hash, dest_repo.path)
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"Could not restore working tree after clone: {e}")
+
+        dest_repo.save_index({})
+        dest_repo.add_remote("origin", str(source_repo.path))
+
+        console.print(f"[green]✓[/green] Cloned into [bold]{dest_path}[/bold]")
+        return True
